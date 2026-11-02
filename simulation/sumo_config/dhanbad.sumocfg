@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+
+    <input>
+        <net-file value="dhanbad_center.net.xml"/>
+        <route-files value="dhanbad_routes.rou.xml"/>
+        <additional-files value="vtype.add.xml"/>
+    </input>
+
+    <time>
+        <begin value="0"/>
+        <end value="600"/>
+    </time>
+
+    <processing>
+        <ignore-route-errors value="true"/>
+        <time-to-teleport value="60"/>
+        <time-to-teleport.highways value="30"/>
+        <max-depart-delay value="60"/>
+        <random value="true"/>
+    </processing>
+
+    <gui_only>
+        <start value="true"/>
+        <delay value="100"/>
+    </gui_only>
+
+    <output>
+        <fcd-output value="fcd.xml"/>
+        <tripinfo-output value="tripinfo.xml"/>
+    </output>
+
+</configuration>
