@@ -17,6 +17,7 @@ from environment.mathematical_model import (
     calculate_execution_reliability,
     calculate_server_reliability,
     calculate_task_reliability,
+    calculate_system_reliability,
 )
 
 
@@ -36,6 +37,9 @@ class IoVOffloadingEnv(gym.Env):
         gamma=0.1,
         server_failure_rate=0.01,
         server_failure_probability=0.05,
+        w_r=None,
+        w_t=None,
+        w_e=None,
         max_steps=None,
     ):
 
@@ -43,6 +47,63 @@ class IoVOffloadingEnv(gym.Env):
 
         # Load task dataset
         self.tasks = pd.read_csv(dataset_path)
+
+        required_columns = [
+            "data_size_bits",
+            "cpu_cycles",
+            "deadline",
+            "vulnerability"
+        ]
+
+        if self.tasks.empty:
+            raise ValueError("Task dataset cannot be empty.")
+
+        if not all(col in self.tasks.columns for col in required_columns):
+            raise ValueError("Task dataset is missing required columns.")
+
+        if not np.isfinite(
+            self.tasks[required_columns].to_numpy(dtype=float)
+        ).all():
+            raise ValueError("Task dataset contains invalid values.")
+
+        if (self.tasks["data_size_bits"] < 0).any():
+            raise ValueError("Data size cannot be negative.")
+
+        if (self.tasks["cpu_cycles"] < 0).any():
+            raise ValueError("CPU cycles cannot be negative.")
+
+        if (self.tasks["deadline"] <= 0).any():
+            raise ValueError("Task deadlines must be positive.")
+
+        if (self.tasks["vulnerability"] < 0).any():
+            raise ValueError("Vulnerability cannot be negative.")
+
+        if num_servers < 1:
+            raise ValueError("At least one MEC server is required.")
+
+        if not 0 < cpu_allocation_fraction <= 1:
+            raise ValueError("CPU allocation fraction must be in (0, 1].")
+
+        # Validate objective weights
+        if None in (w_r, w_t, w_e):
+            raise ValueError(
+                "Please provide the actual objective weights w_r, w_t and w_e."
+            )
+
+        weights = np.array([w_r, w_t, w_e], dtype=float)
+
+        if not np.isfinite(weights).all():
+            raise ValueError("Objective weights must be finite.")
+
+        if (weights < 0).any():
+            raise ValueError("Objective weights cannot be negative.")
+
+        if not np.isclose(np.sum(weights), 1.0):
+            raise ValueError("Objective weights must sum to 1.")
+
+        self.w_r = float(w_r)
+        self.w_t = float(w_t)
+        self.w_e = float(w_e)
 
         self.num_tasks = len(self.tasks)
         self.num_servers = num_servers
@@ -60,31 +121,35 @@ class IoVOffloadingEnv(gym.Env):
         self.server_failure_rate = server_failure_rate
         self.server_failure_probability = server_failure_probability
 
-        self.max_steps = max_steps or self.num_tasks
+        # Episode length
+        if max_steps is not None and max_steps <= 0:
+            raise ValueError("max_steps must be positive.")
+
+        self.max_steps = min(
+            max_steps if max_steps is not None else self.num_tasks,
+            self.num_tasks
+        )
 
         # Action:
         # 0 = Local execution
         # 1...M = MEC server selection
+
         self.action_space = spaces.Discrete(num_servers + 1)
 
-        # State:
-        # [data size, CPU cycles, deadline, vulnerability,
-        #  transmission rate, local CPU,
-        #  available MEC server 1 CPU,
-        #  available MEC server 2 CPU]
-        #
-        # This initial observation design supports at most
-        # two MEC server capacity features. We will generalize
-        # it in the next implementation stage.
+        # Observation:
+        # 6 task/network features + one feature per MEC server
+
+        obs_size = 6 + num_servers
 
         self.observation_space = spaces.Box(
             low=0,
             high=np.inf,
-            shape=(9,),
+            shape=(obs_size,),
             dtype=np.float32
         )
 
         self.current_step = 0
+
         self.total_delay = 0.0
         self.total_energy = 0.0
         self.task_reliabilities = []
@@ -94,6 +159,10 @@ class IoVOffloadingEnv(gym.Env):
         )
 
         self.reset()
+
+    # --------------------------------------------------------
+    # GET CURRENT OBSERVATION
+    # --------------------------------------------------------
 
     def _get_observation(self):
 
@@ -113,27 +182,41 @@ class IoVOffloadingEnv(gym.Env):
 
         return np.array(observation, dtype=np.float32)
 
+    # --------------------------------------------------------
+    # RESET ENVIRONMENT
+    # --------------------------------------------------------
+
     def reset(self, seed=None, options=None):
 
         super().reset(seed=seed)
 
         self.current_step = 0
+
         self.total_delay = 0.0
         self.total_energy = 0.0
         self.task_reliabilities = []
 
         self.server_capacities = np.full(
-            self.num_servers, self.server_cpu, dtype=float
+            self.num_servers,
+            self.server_cpu,
+            dtype=float
         )
 
         observation = self._get_observation()
 
         return observation, {}
 
+    # --------------------------------------------------------
+    # STEP ENVIRONMENT
+    # --------------------------------------------------------
+
     def step(self, action):
 
         if self.current_step >= self.max_steps:
             raise RuntimeError("Episode has ended. Call reset().")
+
+        if not self.action_space.contains(action):
+            raise ValueError("Invalid action.")
 
         task = self.tasks.iloc[self.current_step]
 
@@ -148,115 +231,190 @@ class IoVOffloadingEnv(gym.Env):
 
         success = False
 
+        # ----------------------------------------------------
+        # ACTION 0: LOCAL EXECUTION
+        # ----------------------------------------------------
+
         if action == 0:
 
-            # Local execution
             delay = calculate_execution_delay(
-                cpu_cycles, self.local_cpu
+                cpu_cycles,
+                self.local_cpu
             )
 
-            # Local energy model is not yet specified
-            # in the supplied mathematical formulation.
-            energy = 0.0
+            # Temporary assumptions:
+            # Local energy and reliability models are not yet specified.
 
-            # Local reliability model also needs confirmation.
+            energy = 0.0
             reliability = 1.0
+
+            success = delay <= deadline
+
+        # ----------------------------------------------------
+        # ACTION 1...M: MEC SERVER SELECTION
+        # ----------------------------------------------------
 
         else:
 
             server_index = action - 1
-            
-            # Check whether the selected server has sufficient CPU
+
             available_cpu = self.server_capacities[server_index]
 
             if available_cpu < self.min_server_cpu:
-                allocated_cpu = 0.0
-                delay = float("inf")
+
+                # Server cannot execute the task.
+
+                delay = deadline
                 energy = 0.0
                 reliability = 0.0
+
                 success = False
 
             else:
-                # Allocate a fraction of available CPU
+
+                # Allocate CPU resources
+
                 allocated_cpu = (
                     available_cpu * self.cpu_allocation_fraction
                 )
 
                 # Update remaining server capacity
+
                 self.server_capacities[server_index] -= allocated_cpu
-            # Transmission delay
-            transmission_delay = calculate_transmission_delay(
-                data_size, self.transmission_rate
-            )
 
-            # Execution delay
-            execution_delay = calculate_execution_delay(
-                cpu_cycles, allocated_cpu
-            )
+                # Transmission delay
 
-            delay = transmission_delay + execution_delay
+                transmission_delay = calculate_transmission_delay(
+                    data_size,
+                    self.transmission_rate
+                )
 
-            # Transmission energy
-            energy = calculate_transmission_energy(
-                data_size,
-                self.transmission_rate,
-                self.transmission_power
-            )
+                # Execution delay
 
-            # Reliability calculations
-            r_trans = calculate_transmission_reliability(
-                transmission_delay, self.gamma
-            )
+                execution_delay = calculate_execution_delay(
+                    cpu_cycles,
+                    allocated_cpu
+                )
 
-            r_exec = calculate_execution_reliability(
-                cpu_cycles,
-                allocated_cpu,
-                vulnerability,
-                self.server_failure_rate
-            )
+                delay = transmission_delay + execution_delay
 
-            r_server = calculate_server_reliability(
-                self.server_failure_probability
-            )
+                # Transmission energy
 
-            reliability = calculate_task_reliability(
-                r_trans, r_exec, r_server
-            )
+                energy = calculate_transmission_energy(
+                    data_size,
+                    self.transmission_rate,
+                    self.transmission_power
+                )
 
-        # Deadline check
-        success = delay <= deadline
+                # Transmission reliability
 
-        # Record metrics
+                r_trans = calculate_transmission_reliability(
+                    transmission_delay,
+                    self.gamma
+                )
+
+                # Execution reliability
+
+                r_exec = calculate_execution_reliability(
+                    cpu_cycles,
+                    allocated_cpu,
+                    vulnerability,
+                    self.server_failure_rate
+                )
+
+                # Server reliability
+
+                r_server = calculate_server_reliability(
+                    self.server_failure_probability
+                )
+
+                # Combined task reliability
+
+                reliability = calculate_task_reliability(
+                    r_trans,
+                    r_exec,
+                    r_server
+                )
+
+                success = delay <= deadline
+
+        # ----------------------------------------------------
+        # UPDATE METRICS
+        # ----------------------------------------------------
+
         self.total_delay += delay
         self.total_energy += energy
+
+        # ----------------------------------------------------
+        # WEIGHTED OBJECTIVE REWARD
+        # ----------------------------------------------------
+
+        # System reliability before processing this task
+
+        previous_system_reliability = (
+            calculate_system_reliability(self.task_reliabilities)
+            if self.task_reliabilities
+            else 1.0
+        )
+
+        # Add current task reliability
+
         self.task_reliabilities.append(reliability)
 
-        # Initial reward for testing the environment.
-        # We will align it with the system-level objective
-        # and normalize units before RL training.
-        reward = reliability - (delay / deadline)
+        # System reliability after processing this task
 
-        if not success:
-            reward -= 1.0
+        current_system_reliability = calculate_system_reliability(
+            self.task_reliabilities
+        )
+
+        # Change in system reliability
+
+        reliability_change = (
+            current_system_reliability
+            - previous_system_reliability
+        )
+
+        # Reward based on the weighted objective
+
+        reward = (
+            self.w_r * reliability_change
+            - self.w_t * delay
+            - self.w_e * energy
+        )
+
+        # ----------------------------------------------------
+        # UPDATE STEP
+        # ----------------------------------------------------
 
         self.current_step += 1
 
         terminated = self.current_step >= self.num_tasks
-        truncated = self.current_step >= self.max_steps and not terminated
+
+        truncated = (
+            self.current_step >= self.max_steps
+            and not terminated
+        )
 
         if terminated or truncated:
+
             next_observation = np.zeros(
-                self.observation_space.shape, dtype=np.float32
+                self.observation_space.shape,
+                dtype=np.float32
             )
+
         else:
+
             next_observation = self._get_observation()
 
         info = {
             "delay": delay,
             "energy": energy,
             "reliability": reliability,
+            "system_reliability": current_system_reliability,
             "success": success,
             "execution_action": int(action),
+            "total_delay": self.total_delay,
+            "total_energy": self.total_energy,
         }
 
         return (
@@ -264,5 +422,5 @@ class IoVOffloadingEnv(gym.Env):
             float(reward),
             terminated,
             truncated,
-            info,
+            info
         )
