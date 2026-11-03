@@ -4,3 +4,10 @@ simulation/sumo_config/tripinfo.xml
 
 # VS Code settings
 .vscode/
+# Python cache files
+__pycache__/
+*.py[cod]
+
+# SUMO backup generated output
+simulation_backup/sumo_config/fcd.xml
+simulation_backup/sumo_config/tripinfo.xml

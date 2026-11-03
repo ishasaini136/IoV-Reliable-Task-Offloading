@@ -13,7 +13,6 @@ from environment.mathematical_model import (
     calculate_execution_reliability,
     calculate_server_reliability,
     calculate_task_reliability,
-    calculate_system_reliability,
 )
 
 
@@ -181,6 +180,8 @@ class IoVOffloadingEnv(gym.Env):
 
         self.task_reliabilities = []
 
+        self.average_task_reliability = 0.0
+
         self.server_capacities = np.full(
             self.num_servers,
             self.server_cpu,
@@ -237,9 +238,6 @@ class IoVOffloadingEnv(gym.Env):
                 self.execution_error_rate
             )
 
-            # Local execution has no transmission
-            # and no MEC server failure component.
-
             reliability = execution_reliability
 
             success = delay <= deadline
@@ -267,6 +265,7 @@ class IoVOffloadingEnv(gym.Env):
                     available_cpu * self.cpu_allocation_fraction
                 )
 
+                # Reserve CPU resources
                 self.server_capacities[server_index] -= allocated_cpu
 
                 transmission_delay = calculate_transmission_delay(
@@ -311,6 +310,9 @@ class IoVOffloadingEnv(gym.Env):
 
                 success = delay <= deadline
 
+                # Release CPU after task execution
+                self.server_capacities[server_index] += allocated_cpu
+
         # ----------------------------------------------
         # NORMALIZE DELAY AND ENERGY
         # ----------------------------------------------
@@ -326,22 +328,20 @@ class IoVOffloadingEnv(gym.Env):
         self.total_normalized_energy += normalized_energy
 
         # ----------------------------------------------
-        # SYSTEM RELIABILITY
+        # AVERAGE TASK RELIABILITY
         # ----------------------------------------------
-
-        previous_system_reliability = (
-            calculate_system_reliability(self.task_reliabilities)
-        )
 
         self.task_reliabilities.append(reliability)
 
-        current_system_reliability = calculate_system_reliability(
-            self.task_reliabilities
+        previous_average_reliability = self.average_task_reliability
+
+        self.average_task_reliability = (
+            np.mean(self.task_reliabilities)
         )
 
         reliability_change = (
-            current_system_reliability
-            - previous_system_reliability
+            self.average_task_reliability
+            - previous_average_reliability
         )
 
         # ----------------------------------------------
@@ -349,7 +349,7 @@ class IoVOffloadingEnv(gym.Env):
         # ----------------------------------------------
 
         reward = (
-            self.w_r * reliability_change
+            self.w_r * reliability
             - self.w_t * normalized_delay
             - self.w_e * normalized_energy
         )
@@ -368,27 +368,37 @@ class IoVOffloadingEnv(gym.Env):
         )
 
         if terminated:
+
             next_observation = np.zeros(
                 self.observation_space.shape,
                 dtype=np.float32
             )
 
         else:
-            # Preserve the actual final observation on truncation
+
             next_observation = self._get_observation()
 
         info = {
             "delay": delay,
             "energy": energy,
             "reliability": reliability,
-            "system_reliability": current_system_reliability,
+
+            "average_task_reliability": self.average_task_reliability,
+
+            # Kept for compatibility with existing train.py
+            "system_reliability": self.average_task_reliability,
+
             "reliability_change": reliability_change,
+
             "normalized_delay": normalized_delay,
             "normalized_energy": normalized_energy,
+
             "success": success,
             "execution_action": int(action),
+
             "total_delay": self.total_delay,
             "total_energy": self.total_energy,
+
             "total_normalized_delay": self.total_normalized_delay,
             "total_normalized_energy": self.total_normalized_energy,
         }
@@ -400,4 +410,3 @@ class IoVOffloadingEnv(gym.Env):
             truncated,
             info
         )
-

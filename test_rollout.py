@@ -1,13 +1,10 @@
-
 import torch
 
-from algorithms.a3c import ActorCritic
 from environment.offloading_env import IoVOffloadingEnv
+from algorithms.ppo.agent import PPOAgent
+from algorithms.ppo.rollout_buffer import RolloutBuffer
+from algorithms.ppo.gae import compute_gae
 
-
-# ==========================================
-# STEP 1: Create Environment
-# ==========================================
 
 env = IoVOffloadingEnv(
     num_servers=3,
@@ -16,203 +13,77 @@ env = IoVOffloadingEnv(
     w_e=0.25
 )
 
-
-# ==========================================
-# STEP 2: Create Actor-Critic Model
-# ==========================================
-
-model = ActorCritic(state_dim=9, action_dim=4)
-
-
-# ==========================================
-# STEP 3: Reset Environment
-# ==========================================
+agent = PPOAgent(state_dim=9, action_dim=4)
+buffer = RolloutBuffer()
 
 state, info = env.reset(seed=42)
 
+done = False
 
-# ==========================================
-# STEP 4: Initialize Experience Lists
-# ==========================================
+while not done:
 
-states = []
-actions = []
-rewards = []
-log_probs = []
-values = []
-entropies = []
+    action, log_prob, value = agent.select_action(state)
 
+    next_state, reward, terminated, truncated, info = env.step(action)
 
-# ==========================================
-# STEP 5: Collect Experiences (Rollout)
-# ==========================================
+    done = terminated or truncated
 
-for step in range(5):
-
-    # Convert state to tensor
-    state_tensor = torch.tensor(state, dtype=torch.float32)
-
-    # Forward pass
-    action_logits, state_value = model(state_tensor)
-
-    # Create action distribution
-    distribution = torch.distributions.Categorical(
-        logits=action_logits
+    buffer.add(
+        agent.normalize_state(state).numpy(),
+        action,
+        reward,
+        agent.normalize_state(next_state).numpy(),
+        log_prob,
+        value,
+        terminated,
+        truncated
     )
-
-    # Select action
-    action = distribution.sample()
-
-    # Store experience
-    states.append(state_tensor)
-    actions.append(action.item())
-    log_probs.append(distribution.log_prob(action))
-    values.append(state_value.squeeze())
-    entropies.append(distribution.entropy())
-
-    # Execute action in environment
-    next_state, reward, terminated, truncated, info = env.step(
-        action.item()
-    )
-
-    rewards.append(reward)
 
     state = next_state
 
-    # Stop if episode ends
-    if terminated or truncated:
-        break
 
+# Calculate values of next states
+import numpy as np
 
-# ==========================================
-# STEP 6: Calculate n-step Returns
-# ==========================================
-
-gamma = 0.99
-
-if terminated:
-    R = 0.0
-
-else:
-    next_state_tensor = torch.tensor(
-        next_state, dtype=torch.float32
-    )
-
-    with torch.no_grad():
-        _, next_value = model(next_state_tensor)
-
-    R = next_value.item()
-
-
-returns = []
-
-for reward in reversed(rewards):
-
-    R = reward + gamma * R
-
-    returns.insert(0, R)
-
-
-# ==========================================
-# STEP 7: Calculate Advantages
-# ==========================================
-
-returns_tensor = torch.tensor(
-    returns, dtype=torch.float32
+next_states = torch.tensor(
+    np.array(buffer.next_states),
+    dtype=torch.float32
 )
 
-values_tensor = torch.stack(values)
-
-advantages = returns_tensor - values_tensor
-
-
-# ==========================================
-# STEP 8: Calculate Actor Loss
-# ==========================================
-
-log_probs_tensor = torch.stack(log_probs)
-
-actor_loss = -(
-    log_probs_tensor * advantages.detach()
-).mean()
+with torch.no_grad():
+    next_values = agent.critic(next_states).squeeze(-1).numpy()
 
 
-# ==========================================
-# STEP 9: Calculate Critic Loss
-# ==========================================
-
-critic_loss = 0.5 * advantages.pow(2).mean()
-
-
-# ==========================================
-# STEP 10: Calculate Entropy
-# ==========================================
-
-entropy_tensor = torch.stack(entropies)
-
-entropy = entropy_tensor.mean()
-
-
-# ==========================================
-# STEP 11: Calculate Total Loss
-# ==========================================
-
-value_coef = 0.5
-entropy_coef = 0.01
-
-total_loss = (
-    actor_loss
-    + value_coef * critic_loss
-    - entropy_coef * entropy
+# Calculate advantages and returns using GAE
+advantages, returns = compute_gae(
+    buffer.rewards,
+    buffer.values,
+    next_values.tolist(),
+    buffer.terminateds,
+    buffer.truncateds
 )
 
 
-# ==========================================
-# STEP 12: Update Actor-Critic Network
-# ==========================================
+# Print results
+print("\n--- GAE Verification ---")
 
-import torch.optim as optim
+print("Experiences collected:", len(buffer.states))
 
-# Create optimizer
-optimizer = optim.Adam(model.parameters(), lr=0.001)
+print("Terminated:", sum(buffer.terminateds))
+print("Truncated:", sum(buffer.truncateds))
 
-# Save old weights for testing
-old_weight = model.fc1.weight.detach().clone()
+print("Next values calculated:", len(next_values))
+print("Advantages calculated:", len(advantages))
+print("Returns calculated:", len(returns))
 
-# Clear previous gradients
-optimizer.zero_grad()
+print("\nFirst 5 next values:", next_values[:5])
+print("First 5 advantages:", advantages[:5])
+print("First 5 returns:", returns[:5])
 
-# Calculate gradients
-total_loss.backward()
+print("\nAll advantages finite:",
+      all(torch.isfinite(torch.tensor(advantages))))
 
-# Update network weights
-optimizer.step()
+print("All returns finite:",
+      all(torch.isfinite(torch.tensor(returns))))
 
-# Check whether weights changed
-new_weight = model.fc1.weight.detach()
-
-print("\n========== NETWORK UPDATE ==========")
-print("Weights Updated:", not torch.equal(old_weight, new_weight))
-
-# ==========================================
-# STEP 12: Print Results
-# ==========================================
-
-print("\n========== ROLLOUT RESULTS ==========")
-
-print("Collected Experiences:", len(states))
-print("Actions:", actions)
-print("Rewards:", rewards)
-
-print("\n========== RETURN AND ADVANTAGE ==========")
-
-print("Discounted Returns:", returns)
-print("Predicted Values:", values_tensor.detach().numpy())
-print("Advantages:", advantages.detach().numpy())
-
-print("\n========== LOSS RESULTS ==========")
-
-print("Actor Loss:", actor_loss.item())
-print("Critic Loss:", critic_loss.item())
-print("Entropy:", entropy.item())
-print("Total Loss:", total_loss.item())
+env.close()
