@@ -1,9 +1,4 @@
 
-# ============================================================
-# IoV RELIABLE TASK OFFLOADING
-# Common Reinforcement Learning Environment
-# ============================================================
-
 import numpy as np
 import pandas as pd
 import gymnasium as gym
@@ -13,6 +8,7 @@ from environment.mathematical_model import (
     calculate_transmission_delay,
     calculate_execution_delay,
     calculate_transmission_energy,
+    calculate_local_energy,
     calculate_transmission_reliability,
     calculate_execution_reliability,
     calculate_server_reliability,
@@ -31,12 +27,14 @@ class IoVOffloadingEnv(gym.Env):
         transmission_rate=10e6,
         transmission_power=0.5,
         local_cpu=1e9,
+        local_power=0.2,
         server_cpu=10e9,
         cpu_allocation_fraction=0.20,
         min_server_cpu=1e8,
         gamma=0.1,
-        server_failure_rate=0.01,
+        execution_error_rate=0.01,
         server_failure_probability=0.05,
+        energy_scale=1.0,
         w_r=None,
         w_t=None,
         w_e=None,
@@ -45,7 +43,6 @@ class IoVOffloadingEnv(gym.Env):
 
         super().__init__()
 
-        # Load task dataset
         self.tasks = pd.read_csv(dataset_path)
 
         required_columns = [
@@ -59,47 +56,47 @@ class IoVOffloadingEnv(gym.Env):
             raise ValueError("Task dataset cannot be empty.")
 
         if not all(col in self.tasks.columns for col in required_columns):
-            raise ValueError("Task dataset is missing required columns.")
+            raise ValueError("Missing task dataset columns.")
 
-        if not np.isfinite(
-            self.tasks[required_columns].to_numpy(dtype=float)
-        ).all():
+        task_values = self.tasks[required_columns].to_numpy(dtype=float)
+
+        if not np.isfinite(task_values).all():
             raise ValueError("Task dataset contains invalid values.")
 
         if (self.tasks["data_size_bits"] < 0).any():
-            raise ValueError("Data size cannot be negative.")
+            raise ValueError("Invalid data size.")
 
         if (self.tasks["cpu_cycles"] < 0).any():
-            raise ValueError("CPU cycles cannot be negative.")
+            raise ValueError("Invalid CPU cycles.")
 
         if (self.tasks["deadline"] <= 0).any():
-            raise ValueError("Task deadlines must be positive.")
+            raise ValueError("Invalid deadline.")
 
         if (self.tasks["vulnerability"] < 0).any():
-            raise ValueError("Vulnerability cannot be negative.")
+            raise ValueError("Invalid vulnerability.")
 
         if num_servers < 1:
             raise ValueError("At least one MEC server is required.")
 
         if not 0 < cpu_allocation_fraction <= 1:
-            raise ValueError("CPU allocation fraction must be in (0, 1].")
+            raise ValueError("Invalid CPU allocation fraction.")
 
-        # Validate objective weights
+        if energy_scale <= 0:
+            raise ValueError("Energy scale must be positive.")
+
+        if local_power < 0:
+            raise ValueError("Local power cannot be negative.")
+
         if None in (w_r, w_t, w_e):
-            raise ValueError(
-                "Please provide the actual objective weights w_r, w_t and w_e."
-            )
+            raise ValueError("Provide all objective weights.")
 
         weights = np.array([w_r, w_t, w_e], dtype=float)
 
         if not np.isfinite(weights).all():
-            raise ValueError("Objective weights must be finite.")
+            raise ValueError("Weights must be finite.")
 
-        if (weights < 0).any():
-            raise ValueError("Objective weights cannot be negative.")
-
-        if not np.isclose(np.sum(weights), 1.0):
-            raise ValueError("Objective weights must sum to 1.")
+        if (weights < 0).any() or not np.isclose(weights.sum(), 1.0):
+            raise ValueError("Weights must be non-negative and sum to 1.")
 
         self.w_r = float(w_r)
         self.w_t = float(w_t)
@@ -109,19 +106,22 @@ class IoVOffloadingEnv(gym.Env):
         self.num_servers = num_servers
         self.num_vehicles = num_vehicles
 
-        # Network parameters
         self.transmission_rate = transmission_rate
         self.transmission_power = transmission_power
+
         self.local_cpu = local_cpu
+        self.local_power = local_power
+
         self.server_cpu = server_cpu
         self.cpu_allocation_fraction = cpu_allocation_fraction
         self.min_server_cpu = min_server_cpu
 
         self.gamma = gamma
-        self.server_failure_rate = server_failure_rate
+        self.execution_error_rate = execution_error_rate
         self.server_failure_probability = server_failure_probability
 
-        # Episode length
+        self.energy_scale = energy_scale
+
         if max_steps is not None and max_steps <= 0:
             raise ValueError("max_steps must be positive.")
 
@@ -130,14 +130,7 @@ class IoVOffloadingEnv(gym.Env):
             self.num_tasks
         )
 
-        # Action:
-        # 0 = Local execution
-        # 1...M = MEC server selection
-
         self.action_space = spaces.Discrete(num_servers + 1)
-
-        # Observation:
-        # 6 task/network features + one feature per MEC server
 
         obs_size = 6 + num_servers
 
@@ -148,27 +141,15 @@ class IoVOffloadingEnv(gym.Env):
             dtype=np.float32
         )
 
-        self.current_step = 0
-
-        self.total_delay = 0.0
-        self.total_energy = 0.0
-        self.task_reliabilities = []
-
-        self.server_capacities = np.full(
-            num_servers, server_cpu, dtype=float
-        )
-
         self.reset()
 
-    # --------------------------------------------------------
-    # GET CURRENT OBSERVATION
-    # --------------------------------------------------------
+    # --------------------------------------------------
+    # OBSERVATION
+    # --------------------------------------------------
 
     def _get_observation(self):
 
         task = self.tasks.iloc[self.current_step]
-
-        server_features = self.server_capacities.tolist()
 
         observation = [
             task["data_size_bits"],
@@ -177,14 +158,14 @@ class IoVOffloadingEnv(gym.Env):
             task["vulnerability"],
             self.transmission_rate,
             self.local_cpu,
-            *server_features
+            *self.server_capacities.tolist()
         ]
 
         return np.array(observation, dtype=np.float32)
 
-    # --------------------------------------------------------
-    # RESET ENVIRONMENT
-    # --------------------------------------------------------
+    # --------------------------------------------------
+    # RESET
+    # --------------------------------------------------
 
     def reset(self, seed=None, options=None):
 
@@ -194,6 +175,10 @@ class IoVOffloadingEnv(gym.Env):
 
         self.total_delay = 0.0
         self.total_energy = 0.0
+
+        self.total_normalized_delay = 0.0
+        self.total_normalized_energy = 0.0
+
         self.task_reliabilities = []
 
         self.server_capacities = np.full(
@@ -202,18 +187,16 @@ class IoVOffloadingEnv(gym.Env):
             dtype=float
         )
 
-        observation = self._get_observation()
+        return self._get_observation(), {}
 
-        return observation, {}
-
-    # --------------------------------------------------------
-    # STEP ENVIRONMENT
-    # --------------------------------------------------------
+    # --------------------------------------------------
+    # STEP
+    # --------------------------------------------------
 
     def step(self, action):
 
         if self.current_step >= self.max_steps:
-            raise RuntimeError("Episode has ended. Call reset().")
+            raise RuntimeError("Episode ended. Call reset().")
 
         if not self.action_space.contains(action):
             raise ValueError("Invalid action.")
@@ -228,12 +211,11 @@ class IoVOffloadingEnv(gym.Env):
         delay = 0.0
         energy = 0.0
         reliability = 0.0
-
         success = False
 
-        # ----------------------------------------------------
-        # ACTION 0: LOCAL EXECUTION
-        # ----------------------------------------------------
+        # ----------------------------------------------
+        # LOCAL EXECUTION
+        # ----------------------------------------------
 
         if action == 0:
 
@@ -242,17 +224,29 @@ class IoVOffloadingEnv(gym.Env):
                 self.local_cpu
             )
 
-            # Temporary assumptions:
-            # Local energy and reliability models are not yet specified.
+            energy = calculate_local_energy(
+                cpu_cycles,
+                self.local_cpu,
+                self.local_power
+            )
 
-            energy = 0.0
-            reliability = 1.0
+            execution_reliability = calculate_execution_reliability(
+                cpu_cycles,
+                self.local_cpu,
+                vulnerability,
+                self.execution_error_rate
+            )
+
+            # Local execution has no transmission
+            # and no MEC server failure component.
+
+            reliability = execution_reliability
 
             success = delay <= deadline
 
-        # ----------------------------------------------------
-        # ACTION 1...M: MEC SERVER SELECTION
-        # ----------------------------------------------------
+        # ----------------------------------------------
+        # MEC EXECUTION
+        # ----------------------------------------------
 
         else:
 
@@ -262,34 +256,23 @@ class IoVOffloadingEnv(gym.Env):
 
             if available_cpu < self.min_server_cpu:
 
-                # Server cannot execute the task.
-
                 delay = deadline
                 energy = 0.0
                 reliability = 0.0
-
                 success = False
 
             else:
-
-                # Allocate CPU resources
 
                 allocated_cpu = (
                     available_cpu * self.cpu_allocation_fraction
                 )
 
-                # Update remaining server capacity
-
                 self.server_capacities[server_index] -= allocated_cpu
-
-                # Transmission delay
 
                 transmission_delay = calculate_transmission_delay(
                     data_size,
                     self.transmission_rate
                 )
-
-                # Execution delay
 
                 execution_delay = calculate_execution_delay(
                     cpu_cycles,
@@ -298,37 +281,27 @@ class IoVOffloadingEnv(gym.Env):
 
                 delay = transmission_delay + execution_delay
 
-                # Transmission energy
-
                 energy = calculate_transmission_energy(
                     data_size,
                     self.transmission_rate,
                     self.transmission_power
                 )
 
-                # Transmission reliability
-
                 r_trans = calculate_transmission_reliability(
                     transmission_delay,
                     self.gamma
                 )
 
-                # Execution reliability
-
                 r_exec = calculate_execution_reliability(
                     cpu_cycles,
                     allocated_cpu,
                     vulnerability,
-                    self.server_failure_rate
+                    self.execution_error_rate
                 )
-
-                # Server reliability
 
                 r_server = calculate_server_reliability(
                     self.server_failure_probability
                 )
-
-                # Combined task reliability
 
                 reliability = calculate_task_reliability(
                     r_trans,
@@ -338,53 +311,52 @@ class IoVOffloadingEnv(gym.Env):
 
                 success = delay <= deadline
 
-        # ----------------------------------------------------
-        # UPDATE METRICS
-        # ----------------------------------------------------
+        # ----------------------------------------------
+        # NORMALIZE DELAY AND ENERGY
+        # ----------------------------------------------
+
+        normalized_delay = delay / deadline
+
+        normalized_energy = energy / self.energy_scale
 
         self.total_delay += delay
         self.total_energy += energy
 
-        # ----------------------------------------------------
-        # WEIGHTED OBJECTIVE REWARD
-        # ----------------------------------------------------
+        self.total_normalized_delay += normalized_delay
+        self.total_normalized_energy += normalized_energy
 
-        # System reliability before processing this task
+        # ----------------------------------------------
+        # SYSTEM RELIABILITY
+        # ----------------------------------------------
 
         previous_system_reliability = (
             calculate_system_reliability(self.task_reliabilities)
-            if self.task_reliabilities
-            else 1.0
         )
 
-        # Add current task reliability
-
         self.task_reliabilities.append(reliability)
-
-        # System reliability after processing this task
 
         current_system_reliability = calculate_system_reliability(
             self.task_reliabilities
         )
-
-        # Change in system reliability
 
         reliability_change = (
             current_system_reliability
             - previous_system_reliability
         )
 
-        # Reward based on the weighted objective
+        # ----------------------------------------------
+        # REWARD
+        # ----------------------------------------------
 
         reward = (
             self.w_r * reliability_change
-            - self.w_t * delay
-            - self.w_e * energy
+            - self.w_t * normalized_delay
+            - self.w_e * normalized_energy
         )
 
-        # ----------------------------------------------------
+        # ----------------------------------------------
         # UPDATE STEP
-        # ----------------------------------------------------
+        # ----------------------------------------------
 
         self.current_step += 1
 
@@ -395,15 +367,14 @@ class IoVOffloadingEnv(gym.Env):
             and not terminated
         )
 
-        if terminated or truncated:
-
+        if terminated:
             next_observation = np.zeros(
                 self.observation_space.shape,
                 dtype=np.float32
             )
 
         else:
-
+            # Preserve the actual final observation on truncation
             next_observation = self._get_observation()
 
         info = {
@@ -411,10 +382,15 @@ class IoVOffloadingEnv(gym.Env):
             "energy": energy,
             "reliability": reliability,
             "system_reliability": current_system_reliability,
+            "reliability_change": reliability_change,
+            "normalized_delay": normalized_delay,
+            "normalized_energy": normalized_energy,
             "success": success,
             "execution_action": int(action),
             "total_delay": self.total_delay,
             "total_energy": self.total_energy,
+            "total_normalized_delay": self.total_normalized_delay,
+            "total_normalized_energy": self.total_normalized_energy,
         }
 
         return (
@@ -424,3 +400,4 @@ class IoVOffloadingEnv(gym.Env):
             truncated,
             info
         )
+
