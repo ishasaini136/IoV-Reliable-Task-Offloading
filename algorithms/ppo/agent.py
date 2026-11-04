@@ -63,14 +63,11 @@ class PPOAgent:
         entropy_coef=0.01
     ):
 
-        # Convert states into tensors
+        # States are already normalized in train.py
         states = torch.tensor(
             np.asarray(buffer.states),
             dtype=torch.float32
         )
-
-        # Normalize states consistently
-        states = states / self.state_scale
 
         actions = torch.tensor(
             buffer.actions,
@@ -190,4 +187,3 @@ class PPOAgent:
             "actor_loss": total_actor_loss / update_count,
             "critic_loss": total_critic_loss / update_count
         }
-
