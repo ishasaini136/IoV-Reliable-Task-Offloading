@@ -1,6 +1,2 @@
-# SUMO generated output files
-simulation/sumo_config/fcd.xml
-simulation/sumo_config/tripinfo.xml
-
-# VS Code settings
-.vscode/
+﻿__pycache__/
+*.py[cod]
