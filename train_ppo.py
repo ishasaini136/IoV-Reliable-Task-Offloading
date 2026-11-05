@@ -13,7 +13,7 @@ from algorithms.ppo.gae import compute_gae
 # CONFIGURATION
 # -----------------------------------------
 
-NUM_EPISODES = 100
+NUM_EPISODES = 200
 NUM_SERVERS = 3
 
 GAMMA = 1.0

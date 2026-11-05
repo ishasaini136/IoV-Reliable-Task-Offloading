@@ -515,7 +515,7 @@ class IoVOffloadingEnv(gym.Env):
                             cpu_cycles,
                             allocated_cpu,
                             vulnerability,
-                            self.server_failure_rate,
+                            self.server_failure_probability,
                         )
                     )
 
