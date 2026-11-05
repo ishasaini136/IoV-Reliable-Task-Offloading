@@ -11,3 +11,5 @@ __pycache__/
 # SUMO backup generated output
 simulation_backup/sumo_config/fcd.xml
 simulation_backup/sumo_config/tripinfo.xml
+﻿__pycache__/
+*.py[cod]
