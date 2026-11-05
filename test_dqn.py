@@ -6,7 +6,7 @@ from stable_baselines3 import DQN
 from environment.offloading_env import IoVOffloadingEnv
 
 
-def test_dqn(number_of_episodes=10):
+def test_dqn(number_of_episodes=200):
 
     os.makedirs("results", exist_ok=True)
 
@@ -115,4 +115,4 @@ def test_dqn(number_of_episodes=10):
 
 
 if __name__ == "__main__":
-    test_dqn(number_of_episodes=10)
+    test_dqn(number_of_episodes=200)
