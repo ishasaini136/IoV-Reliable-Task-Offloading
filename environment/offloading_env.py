@@ -369,7 +369,7 @@ class IoVOffloadingEnv(gym.Env):
 
         if action_int == 0:
 
-         if action == 0:
+        if action == 0:
 
             delay = calculate_execution_delay(
                 cpu_cycles,
