@@ -1,93 +1,118 @@
 
+import os
+import numpy as np
+import pandas as pd
 from stable_baselines3 import DQN
 from environment.offloading_env import IoVOffloadingEnv
 
 
-def test_dqn():
+def test_dqn(number_of_episodes=10):
+
+    os.makedirs("results", exist_ok=True)
 
     env = IoVOffloadingEnv()
 
     try:
-        # Load trained model
-        model = DQN.load("models/dqn_iov", env=env)
+        # Load already trained model
+        model = DQN.load("models/dqn_iov.zip", env=env)
 
-        obs, info = env.reset()
+        all_episode_results = []
 
-        total_reward = 0.0
-        step = 0
-        done = False
+        print("\n===== DQN EVALUATION STARTED =====")
 
-        # Initialize counters BEFORE the loop
-        action_counts = {
-            0: 0,
-            1: 0,
-            2: 0,
-            3: 0
-        }
+        for episode in range(1, number_of_episodes + 1):
 
-        success_count = 0
-        failure_count = 0
+            obs, info = env.reset()
 
-        print("\n===== DQN TASK OFFLOADING DEMO =====")
+            total_reward = 0.0
+            delays = []
+            energies = []
+            reliabilities = []
 
-        while not done:
+            success_count = 0
+            step = 0
+            done = False
 
-            action, _states = model.predict(
-                obs, deterministic=True
-            )
+            while not done:
 
-            action = int(action)
+                action, _states = model.predict(
+                    obs, deterministic=True
+                )
 
-            obs, reward, terminated, truncated, info = env.step(action)
+                action = int(action)
 
-            # Update total reward and steps
-            total_reward += float(reward)
-            step += 1
+                obs, reward, terminated, truncated, info = env.step(action)
 
-            # IMPORTANT: These updates must be INSIDE the loop
-            action_counts[action] += 1
+                total_reward += float(reward)
 
-            if info.get("success", False):
-                success_count += 1
-            else:
-                failure_count += 1
+                delays.append(info["delay"])
+                energies.append(info["energy"])
+                reliabilities.append(info["reliability"])
 
-            done = terminated or truncated
+                if info["success"]:
+                    success_count += 1
 
-            action_name = (
-                "Local Execution" if action == 0
-                else f"MEC Server {action}"
-            )
+                step += 1
+                done = terminated or truncated
 
-            print(f"\nTask Step: {step}")
-            print(f"Selected Action: {action_name}")
-            print(f"Delay: {info.get('delay', 'N/A')}")
-            print(f"Energy: {info.get('energy', 'N/A')}")
-            print(f"Reliability: {info.get('reliability', 'N/A')}")
-            print(f"Success: {info.get('success', 'N/A')}")
+            # Calculate episode metrics
+            average_reliability = np.mean(reliabilities)
+            minimum_reliability = np.min(reliabilities)
+            maximum_reliability = np.max(reliabilities)
 
-        # Final results
-        print("\n===== FINAL RESULTS =====")
-        print("Total Steps:", step)
-        print("Total Reward:", total_reward)
+            average_delay = np.mean(delays)
+            average_energy = np.mean(energies)
+            total_energy = np.sum(energies)
 
-        print("\n===== ACTION DISTRIBUTION =====")
-        print("Local Execution:", action_counts[0])
-        print("MEC Server 1:", action_counts[1])
-        print("MEC Server 2:", action_counts[2])
-        print("MEC Server 3:", action_counts[3])
+            success_rate = (success_count / step) * 100 if step else 0
 
-        print("\n===== SUCCESS RATE =====")
-        print("Successful Tasks:", success_count)
-        print("Failed Tasks:", failure_count)
+            # DQN is not an actor-critic algorithm
+            actor_loss = np.nan
+            critic_loss = np.nan
 
-        if step > 0:
-            success_rate = (success_count / step) * 100
+            episode_result = {
+                "episode": episode,
+                "reward": total_reward,
+                "average_task_reliability": average_reliability,
+                "minimum_reliability": minimum_reliability,
+                "maximum_reliability": maximum_reliability,
+                "average_delay": average_delay,
+                "average_energy": average_energy,
+                "total_energy": total_energy,
+                "success_rate": success_rate,
+                "actor_loss": actor_loss,
+                "critic_loss": critic_loss
+            }
+
+            all_episode_results.append(episode_result)
+
+            print(f"\nEpisode: {episode}")
+            print(f"Reward: {total_reward:.4f}")
+            print(f"Average Reliability: {average_reliability:.4f}")
+            print(f"Minimum Reliability: {minimum_reliability:.4f}")
+            print(f"Maximum Reliability: {maximum_reliability:.4f}")
+            print(f"Average Delay: {average_delay:.4f}")
+            print(f"Average Energy: {average_energy:.4f}")
+            print(f"Total Energy: {total_energy:.4f}")
             print(f"Success Rate: {success_rate:.2f}%")
+
+        # Save all episode results
+        df = pd.DataFrame(all_episode_results)
+
+        df.to_csv(
+            "results/dqn_results.csv",
+            index=False
+        )
+
+        print("\n===== DQN EVALUATION COMPLETED =====")
+        print("Results saved: results/dqn_results.csv")
+
+        print("\n===== DQN RESULTS TABLE =====")
+        print(df.to_string(index=False))
 
     finally:
         env.close()
 
 
 if __name__ == "__main__":
-    test_dqn()
+    test_dqn(number_of_episodes=10)
