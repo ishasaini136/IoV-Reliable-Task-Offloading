@@ -1,4 +1,4 @@
-
+import csv
 import torch
 import torch.optim as optim
 import torch.multiprocessing as mp
@@ -7,47 +7,32 @@ from algorithms.a3c import ActorCritic
 from environment.offloading_env import IoVOffloadingEnv
 
 
-# ------------------------------------------------
-# STEP 1: Shared Adam Optimizer
-# ------------------------------------------------
-
+# Shared Adam Optimizer
 class SharedAdam(optim.Adam):
 
     def __init__(self, params, lr=0.001):
-
         super(SharedAdam, self).__init__(params, lr=lr)
 
+        # Initialize optimizer states in shared memory
         for group in self.param_groups:
+            for p in group["params"]:
+                state = self.state[p]
 
-            for param in group["params"]:
+                state["step"] = torch.zeros(1)
+                state["exp_avg"] = torch.zeros_like(p.data)
+                state["exp_avg_sq"] = torch.zeros_like(p.data)
 
-                state = self.state[param]
-
-                state["step"] = torch.zeros(
-                    (), dtype=torch.float32
-                ).share_memory_()
-
-                state["exp_avg"] = torch.zeros_like(
-                    param
-                ).share_memory_()
-
-                state["exp_avg_sq"] = torch.zeros_like(
-                    param
-                ).share_memory_()
+                state["step"].share_memory_()
+                state["exp_avg"].share_memory_()
+                state["exp_avg_sq"].share_memory_()
 
 
-# ------------------------------------------------
-# STEP 2: Worker Function
-# ------------------------------------------------
-
+# Worker Function
 def train_worker(global_model, optimizer, lock, worker_id):
 
-    # Create local network
     local_model = ActorCritic(9, 4)
 
-    # Create IoV environment
     env = IoVOffloadingEnv(
-        num_servers=3,
         w_r=0.5,
         w_t=0.25,
         w_e=0.25
@@ -55,25 +40,21 @@ def train_worker(global_model, optimizer, lock, worker_id):
 
     gamma = 0.99
     rollout_steps = 5
-    episodes = 10
+    episodes = 100
 
     for episode in range(episodes):
 
-        state, info = env.reset(
-            seed=42 + worker_id * 100 + episode
-        )
+        state, _ = env.reset()
+        episode_reward = 0.0
 
         terminated = False
         truncated = False
-        episode_reward = 0.0
 
         while not (terminated or truncated):
 
-            # Synchronize local network with global network
+            # Synchronize local model with global model
             with lock:
-                local_model.load_state_dict(
-                    global_model.state_dict()
-                )
+                local_model.load_state_dict(global_model.state_dict())
 
             log_probs = []
             values = []
@@ -83,13 +64,9 @@ def train_worker(global_model, optimizer, lock, worker_id):
             # Collect rollout
             for step in range(rollout_steps):
 
-                state_tensor = torch.tensor(
-                    state, dtype=torch.float32
-                )
+                state_tensor = torch.FloatTensor(state).unsqueeze(0)
 
-                action_logits, state_value = local_model(
-                    state_tensor
-                )
+                action_logits, value = local_model(state_tensor)
 
                 distribution = torch.distributions.Categorical(
                     logits=action_logits
@@ -97,21 +74,18 @@ def train_worker(global_model, optimizer, lock, worker_id):
 
                 action = distribution.sample()
 
-                log_probs.append(
-                    distribution.log_prob(action)
-                )
-
-                values.append(state_value.squeeze())
-
-                entropies.append(
-                    distribution.entropy()
-                )
+                log_prob = distribution.log_prob(action)
+                entropy = distribution.entropy()
 
                 next_state, reward, terminated, truncated, info = env.step(
                     action.item()
                 )
 
+                log_probs.append(log_prob.squeeze())
+                values.append(value.squeeze())
                 rewards.append(reward)
+                entropies.append(entropy.squeeze())
+
                 episode_reward += reward
                 state = next_state
 
@@ -120,55 +94,46 @@ def train_worker(global_model, optimizer, lock, worker_id):
 
             # Calculate bootstrap value
             if terminated:
-
                 R = 0.0
-
             else:
-
-                next_state_tensor = torch.tensor(
-                    state, dtype=torch.float32
-                )
-
                 with torch.no_grad():
+                    next_state_tensor = torch.FloatTensor(
+                        state
+                    ).unsqueeze(0)
 
-                    _, next_value = local_model(
-                        next_state_tensor
-                    )
+                    _, next_value = local_model(next_state_tensor)
+                    R = next_value.item()
 
-                R = next_value.item()
-
-            # Calculate n-step returns
+            # Calculate discounted returns
             returns = []
 
             for reward in reversed(rewards):
-
                 R = reward + gamma * R
+                returns.append(R)
 
-                returns.insert(0, R)
+            returns.reverse()
 
-            returns_tensor = torch.tensor(
-                returns, dtype=torch.float32
+            returns = torch.tensor(
+                returns,
+                dtype=torch.float32
             )
 
+            values = torch.stack(values)
+            log_probs = torch.stack(log_probs)
+            entropies = torch.stack(entropies)
+
             # Calculate advantages
-            values_tensor = torch.stack(values)
+            advantages = returns - values
 
-            advantages = returns_tensor - values_tensor
-
-            # Actor loss
-            log_probs_tensor = torch.stack(log_probs)
-
+            # Calculate losses
             actor_loss = -(
-                log_probs_tensor * advantages.detach()
+                log_probs * advantages.detach()
             ).mean()
 
-            # Critic loss
             critic_loss = 0.5 * advantages.pow(2).mean()
 
-            # Entropy
-            entropy = torch.stack(entropies).mean()
+            entropy = entropies.mean()
 
-            # Total loss
             total_loss = (
                 actor_loss
                 + 0.5 * critic_loss
@@ -177,10 +142,9 @@ def train_worker(global_model, optimizer, lock, worker_id):
 
             # Calculate local gradients
             local_model.zero_grad()
-
             total_loss.backward()
 
-            # Apply gradients to global network
+            # Update global model
             with lock:
 
                 optimizer.zero_grad()
@@ -189,60 +153,73 @@ def train_worker(global_model, optimizer, lock, worker_id):
                     global_model.parameters(),
                     local_model.parameters()
                 ):
-
-                    if local_param.grad is not None:
-
-                        global_param.grad = (
-                            local_param.grad.detach().clone()
-                        )
+                    global_param.grad = local_param.grad
 
                 optimizer.step()
 
+            if terminated or truncated:
+                break
+
+        # Print episode reward
         print(
-            "Worker:", worker_id,
-            "| Episode:", episode + 1,
-            "| Reward:", round(episode_reward, 4),
+            f"Worker: {worker_id} | "
+            f"Episode: {episode + 1} | "
+            f"Reward: {episode_reward:.4f}",
             flush=True
         )
 
-    print(
-        "Worker", worker_id, "finished.",
-        flush=True
-    )
+        # Save episode reward in CSV
+        with lock:
+            with open(
+                "a3c_training.csv",
+                "a",
+                newline=""
+            ) as file:
+
+                writer = csv.writer(file)
+
+                writer.writerow([
+                    worker_id,
+                    episode + 1,
+                    episode_reward
+                ])
+
+    env.close()
 
 
-# ------------------------------------------------
-# STEP 3: Main Training Function
-# ------------------------------------------------
-
+# Main Function
 def main():
 
-    # Create global Actor-Critic network
-    global_model = ActorCritic(
-        state_dim=9,
-        action_dim=4
-    )
-
-    # Share network parameters between processes
+    global_model = ActorCritic(9, 4)
     global_model.share_memory()
 
-    # Create shared optimizer
     optimizer = SharedAdam(
         global_model.parameters(),
         lr=0.001
     )
 
-    # Lock for safe global updates
     lock = mp.Lock()
 
-    # Number of workers
     num_workers = 2
 
-    processes = []
+    # Create CSV file and write header
+    with open(
+        "a3c_training.csv",
+        "w",
+        newline=""
+    ) as file:
 
-    print("Starting A3C Training...")
+        writer = csv.writer(file)
+
+        writer.writerow([
+            "Worker",
+            "Episode",
+            "Total Reward"
+        ])
 
     # Start workers
+    processes = []
+
     for worker_id in range(num_workers):
 
         process = mp.Process(
@@ -256,43 +233,33 @@ def main():
         )
 
         process.start()
-
         processes.append(process)
 
     # Wait for workers to finish
     for process in processes:
-
         process.join()
 
-    # Check worker status
+    # Check worker errors
     for process in processes:
-
         if process.exitcode != 0:
-
             raise RuntimeError(
-                "Worker failed with exit code: "
-                + str(process.exitcode)
+                f"Worker process failed with exit code {process.exitcode}"
             )
 
-    # Save trained global network
+    # Save trained model
     torch.save(
         global_model.state_dict(),
         "a3c_model.pth"
     )
 
-    print("\nAll workers completed successfully.")
+    print("\nTraining completed!")
+    print("Model saved as a3c_model.pth")
+    print("Training rewards saved as a3c_training.csv")
 
-    print("A3C model saved successfully.")
-
-
-# ------------------------------------------------
-# STEP 4: Program Entry Point
-# ------------------------------------------------
 
 if __name__ == "__main__":
 
     mp.freeze_support()
-
     mp.set_start_method("spawn", force=True)
 
     main()
