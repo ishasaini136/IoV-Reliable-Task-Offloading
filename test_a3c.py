@@ -15,196 +15,150 @@ class ActorCritic(nn.Module):
 
         super(ActorCritic, self).__init__()
 
-        # -------------------------------
-        # 1. Shared Neural Network Layers
-        # -------------------------------
-
+        # Shared layers
         self.fc1 = nn.Linear(state_dim, 128)
         self.fc2 = nn.Linear(128, 128)
 
-        # -------------------------------
-        # 2. Actor Network
-        # -------------------------------
-        # Produces action scores (logits)
-
+        # Actor network
         self.actor = nn.Linear(128, action_dim)
 
-        # -------------------------------
-        # 3. Critic Network
-        # -------------------------------
-        # Estimates the value of the state
-
+        # Critic network
         self.critic = nn.Linear(128, 1)
-
-    # ======================================================
-    # FORWARD PASS
-    # ======================================================
 
     def forward(self, state):
 
-        # Shared layers
         x = F.relu(self.fc1(state))
         x = F.relu(self.fc2(x))
 
-        # Actor output
         action_logits = self.actor(x)
-
-        # Critic output
         state_value = self.critic(x)
 
         return action_logits, state_value
-
-    # ======================================================
-    # SELECT ACTION
-    # ======================================================
 
     def select_action(self, state):
 
         with torch.no_grad():
 
-            # Get actor output
             action_logits, _ = self.forward(state)
 
-            # Convert logits into probabilities
-            probabilities = F.softmax(action_logits, dim=-1)
-
-            # Create probability distribution
             distribution = torch.distributions.Categorical(
-                probabilities
+                logits=action_logits
             )
 
-            # Sample an action
             action = distribution.sample()
 
         return action.item()
 
 
 # ==========================================================
-# END OF ACTOR-CRITIC NETWORK
-# ==========================================================
-# ==========================================================
 # TEST ACTOR-CRITIC NETWORK
 # ==========================================================
 
-state_dim = 9
-action_dim = 4
+if __name__ == "__main__":
 
-# Create the network
-model = ActorCritic(state_dim, action_dim)
+    state_dim = 18
+    action_dim = 4
 
-# Create a sample state
-state = torch.rand(state_dim)
+    model = ActorCritic(state_dim, action_dim)
 
-# Forward pass
-action_logits, state_value = model(state)
+    state = torch.rand(state_dim)
 
-# Convert logits into probabilities
-probabilities = F.softmax(action_logits, dim=-1)
+    action_logits, state_value = model(state)
 
-print("Action probabilities:", probabilities)
-print("Sum of probabilities:", probabilities.sum().item())
+    probabilities = F.softmax(action_logits, dim=-1)
 
-distribution = torch.distributions.Categorical(probabilities)
+    print("Action probabilities:", probabilities)
+    print("Sum of probabilities:", probabilities.sum().item())
 
-action = distribution.sample()
+    distribution = torch.distributions.Categorical(
+        logits=action_logits
+    )
 
-log_probability = distribution.log_prob(action)
+    action = distribution.sample()
 
-print("Sampled action:", action.item())
-print("Log probability:", log_probability.item())
+    log_probability = distribution.log_prob(action)
 
-# ==========================================
-# A3C LOSS CALCULATION TEST
-# ==========================================
+    print("Sampled action:", action.item())
+    print("Log probability:", log_probability.item())
 
-# Sample target return for testing
-target_return = torch.tensor([8.75])
+    # A3C loss calculation test
 
-# Calculate advantage
-advantage = target_return - state_value
+    target_return = torch.tensor([8.75])
 
-# Actor loss
-actor_loss = -log_probability * advantage.detach()
+    advantage = target_return - state_value
 
-# Critic loss
-critic_loss = 0.5 * advantage.pow(2).mean()
+    actor_loss = -log_probability * advantage.detach()
 
-# Entropy
-entropy = distribution.entropy()
+    critic_loss = 0.5 * advantage.pow(2).mean()
 
-# Coefficients
-value_coef = 0.5
-entropy_coef = 0.01
+    entropy = distribution.entropy()
 
-# Total loss
-total_loss = (
-    actor_loss
-    + value_coef * critic_loss
-    - entropy_coef * entropy
-)
+    value_coef = 0.5
+    entropy_coef = 0.01
 
-print("Target Return:", target_return.item())
-print("Advantage:", advantage.item())
-print("Actor Loss:", actor_loss.item())
-print("Critic Loss:", critic_loss.item())
-print("Entropy:", entropy.item())
-print("Total Loss:", total_loss.item())
+    total_loss = (
+        actor_loss
+        + value_coef * critic_loss
+        - entropy_coef * entropy
+    )
 
-# ==========================================
-# UPDATE NETWORK WEIGHTS
-# ==========================================
+    print("Target Return:", target_return.item())
+    print("Advantage:", advantage.item())
+    print("Actor Loss:", actor_loss.item())
+    print("Critic Loss:", critic_loss.item())
+    print("Entropy:", entropy.item())
+    print("Total Loss:", total_loss.item())
 
-# Create optimizer
-optimizer = optim.Adam(model.parameters(), lr=0.001)
+    # Update network weights
 
-# Store old weights
-old_weight = model.fc1.weight.detach().clone()
+    optimizer = optim.Adam(
+        model.parameters(),
+        lr=0.001
+    )
 
-# Clear previous gradients
-optimizer.zero_grad()
+    old_weight = model.fc1.weight.detach().clone()
 
-# Calculate gradients
-total_loss.backward()
+    optimizer.zero_grad()
 
-# Update weights
-optimizer.step()
+    total_loss.backward()
 
-# Store new weights
-new_weight = model.fc1.weight.detach()
+    optimizer.step()
 
-# Check whether weights changed
-print("Weights updated:", not torch.equal(old_weight, new_weight))
+    new_weight = model.fc1.weight.detach()
 
-# Print outputs
-print("Action logits:", action_logits)
-print("Action logits shape:", action_logits.shape)
+    print(
+        "Weights updated:",
+        not torch.equal(old_weight, new_weight)
+    )
 
-print("State value:", state_value)
-print("State value shape:", state_value.shape)
+    print("Action logits:", action_logits)
+    print("Action logits shape:", action_logits.shape)
 
-# Select an action
-action = model.select_action(state)
+    print("State value:", state_value)
+    print("State value shape:", state_value.shape)
 
-print("Selected action:", action)
+    action = model.select_action(state)
 
-def calculate_returns(rewards, gamma):
+    print("Selected action:", action)
 
-    returns = []
-    G = 0
+    # Discounted returns function
 
-    # Calculate returns from last step to first
-    for reward in reversed(rewards):
-        G = reward + gamma * G
-        returns.insert(0, G)
+    def calculate_returns(rewards, gamma):
 
-    return returns
+        returns = []
+        G = 0
 
+        for reward in reversed(rewards):
 
-# Test the function
-rewards = [2, 3, 5]
-gamma = 0.9
+            G = reward + gamma * G
+            returns.insert(0, G)
 
-returns = calculate_returns(rewards, gamma)
+        return returns
 
-print("Rewards:", rewards)
-print("Discounted Returns:", returns)
+    rewards = [2, 3, 5]
+    gamma = 0.9
+
+    returns = calculate_returns(rewards, gamma)
+
+    print("Rewards:", rewards)
+    print("Discounted Returns:", returns)

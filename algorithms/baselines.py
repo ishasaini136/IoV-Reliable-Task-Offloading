@@ -3,18 +3,124 @@ import copy
 import numpy as np
 
 
+# ============================================================
+# COMMON RESULT FUNCTION
+# ============================================================
+
+def calculate_results(
+    algorithm,
+    rewards,
+    delays,
+    energies,
+    reliabilities,
+    successes,
+    actions,
+    invalid_count
+):
+
+    if len(rewards) == 0:
+        raise ValueError("No tasks were evaluated.")
+
+    total_reward = float(np.sum(rewards))
+
+    return {
+        "algorithm": algorithm,
+
+        # Total reward for the complete episode
+        "average_reward": total_reward,
+        "total_reward": total_reward,
+
+        "average_task_reliability": float(
+            np.mean(reliabilities)
+        ),
+
+        "minimum_reliability": float(
+            np.min(reliabilities)
+        ),
+
+        "maximum_reliability": float(
+            np.max(reliabilities)
+        ),
+
+        "average_delay": float(np.mean(delays)),
+
+        "average_energy": float(np.mean(energies)),
+
+        "total_energy": float(np.sum(energies)),
+
+        "success_rate": float(
+            np.mean(successes) * 100
+        ),
+
+        "local_tasks": int(actions.count(0)),
+
+        "mec_server_1_tasks": int(actions.count(1)),
+
+        "mec_server_2_tasks": int(actions.count(2)),
+
+        "mec_server_3_tasks": int(actions.count(3)),
+
+        "invalid_actions": int(invalid_count)
+    }
+
+
+# ============================================================
+# COMMON EPISODE RUNNER
+# ============================================================
+
+def run_episode(env, algorithm, action_selector):
+
+    env.reset()
+
+    rewards = []
+    delays = []
+    energies = []
+    reliabilities = []
+    successes = []
+    actions = []
+
+    invalid_count = 0
+
+    terminated = False
+    truncated = False
+
+    while not (terminated or truncated):
+
+        action = action_selector(env)
+
+        observation, reward, terminated, truncated, info = (
+            env.step(action)
+        )
+
+        rewards.append(reward)
+        delays.append(info["delay"])
+        energies.append(info["energy"])
+        reliabilities.append(info["reliability"])
+        successes.append(info["success"])
+
+        actions.append(action)
+
+        # Count actual invalid MEC actions
+        if info.get("invalid_action", False):
+            invalid_count += 1
+
+    return calculate_results(
+        algorithm,
+        rewards,
+        delays,
+        energies,
+        reliabilities,
+        successes,
+        actions,
+        invalid_count
+    )
+
+
+# ============================================================
+# GREEDY BASELINE
+# ============================================================
+
 class GreedyBaseline:
-    """
-    Greedy task-offloading algorithm.
-
-    At every step, evaluates all available actions:
-        0 -> Local execution
-        1 -> MEC Server 1
-        2 -> MEC Server 2
-        3 -> MEC Server 3
-
-    Selects the action that provides the maximum immediate reward.
-    """
 
     def __init__(self, env):
         self.env = env
@@ -24,18 +130,12 @@ class GreedyBaseline:
         best_action = 0
         best_reward = float("-inf")
 
-        # Evaluate every possible action
         for action in range(self.env.action_space.n):
 
-            # Work on a temporary environment copy
             temp_env = copy.deepcopy(self.env)
 
-            # Execute the candidate action
-            _, reward, terminated, truncated, info = (
-                temp_env.step(action)
-            )
+            _, reward, _, _, _ = temp_env.step(action)
 
-            # Choose the action with maximum reward
             if reward > best_reward:
                 best_reward = reward
                 best_action = action
@@ -44,69 +144,27 @@ class GreedyBaseline:
 
 
 def run_greedy_episode(env):
-    """
-    Runs one complete episode using the Greedy baseline
-    and records performance metrics.
-    """
 
     greedy = GreedyBaseline(env)
 
-    observation, _ = env.reset()
+    return run_episode(
+        env,
+        "Greedy",
+        lambda current_env: greedy.select_action()
+    )
 
-    rewards = []
-    delays = []
-    energies = []
-    reliabilities = []
-    successes = []
-    actions = []
 
-    terminated = False
-    truncated = False
-
-    while not (terminated or truncated):
-
-        # Select action using Greedy
-        action = greedy.select_action()
-
-        # Execute selected action in actual environment
-        observation, reward, terminated, truncated, info = (
-            env.step(action)
-        )
-
-        # Store results
-        rewards.append(reward)
-        delays.append(info["delay"])
-        energies.append(info["energy"])
-        reliabilities.append(info["reliability"])
-        successes.append(info["success"])
-        actions.append(action)
-
-    # Calculate final performance metrics
-    results = {
-        "algorithm": "Greedy",
-        "average_reward": float(np.mean(rewards)),
-        "average_task_reliability": float(np.mean(reliabilities)),
-        "minimum_reliability": float(np.min(reliabilities)),
-        "maximum_reliability": float(np.max(reliabilities)),
-        "average_delay": float(np.mean(delays)),
-        "average_energy": float(np.mean(energies)),
-        "total_energy": float(np.sum(energies)),
-        "success_rate": float(np.mean(successes) * 100),
-        "local_tasks": int(actions.count(0)),
-        "mec_server_1_tasks": int(actions.count(1)),
-        "mec_server_2_tasks": int(actions.count(2)),
-        "mec_server_3_tasks": int(actions.count(3))
-    }
-
-    return results
-
+# ============================================================
+# HEFT BASELINE
+# ============================================================
 
 class HEFTBaseline:
-    """
-    Simplified HEFT-inspired earliest-finish-time baseline.
 
-    Assigns each task to the execution option with the
-    minimum estimated completion time.
+    """
+    Simplified HEFT-inspired earliest-finish-time heuristic.
+
+    Selects the feasible execution option with minimum
+    estimated completion time.
     """
 
     def __init__(self, env):
@@ -120,21 +178,35 @@ class HEFTBaseline:
         cpu_cycles = float(task["cpu_cycles"])
 
         # Local execution time
-        local_time = cpu_cycles / self.env.local_cpu
+        local_time = (
+            cpu_cycles / self.env.local_cpu
+        )
 
         best_action = 0
         best_finish_time = local_time
 
-        # Evaluate MEC servers
+        # Get current vehicle connectivity
+        _, distances, connectivity = (
+            self.env._get_vehicle_information()
+        )
+
         for server_index in range(self.env.num_servers):
 
-            available_cpu = self.env.server_capacities[server_index]
+            # Check MEC connectivity
+            if not connectivity[server_index]:
+                continue
+
+            # Check available CPU
+            available_cpu = (
+                self.env.server_capacities[server_index]
+            )
 
             if available_cpu < self.env.min_server_cpu:
                 continue
 
             allocated_cpu = (
-                available_cpu * self.env.cpu_allocation_fraction
+                available_cpu *
+                self.env.cpu_allocation_fraction
             )
 
             if allocated_cpu <= 0:
@@ -144,9 +216,13 @@ class HEFTBaseline:
                 data_size / self.env.transmission_rate
             )
 
-            execution_time = cpu_cycles / allocated_cpu
+            execution_time = (
+                cpu_cycles / allocated_cpu
+            )
 
-            finish_time = transmission_time + execution_time
+            finish_time = (
+                transmission_time + execution_time
+            )
 
             if finish_time < best_finish_time:
 
@@ -160,63 +236,27 @@ def run_heft_episode(env):
 
     heft = HEFTBaseline(env)
 
-    observation, _ = env.reset()
-
-    rewards = []
-    delays = []
-    energies = []
-    reliabilities = []
-    successes = []
-    actions = []
-
-    terminated = False
-    truncated = False
-
-    while not (terminated or truncated):
-
-        action = heft.select_action()
-
-        observation, reward, terminated, truncated, info = (
-            env.step(action)
-        )
-
-        rewards.append(reward)
-        delays.append(info["delay"])
-        energies.append(info["energy"])
-        reliabilities.append(info["reliability"])
-        successes.append(info["success"])
-        actions.append(action)
-
-    return {
-        "algorithm": "HEFT",
-        "average_reward": float(np.mean(rewards)),
-        "average_task_reliability": float(np.mean(reliabilities)),
-        "minimum_reliability": float(np.min(reliabilities)),
-        "maximum_reliability": float(np.max(reliabilities)),
-        "average_delay": float(np.mean(delays)),
-        "average_energy": float(np.mean(energies)),
-        "total_energy": float(np.sum(energies)),
-        "success_rate": float(np.mean(successes) * 100),
-        "local_tasks": int(actions.count(0)),
-        "mec_server_1_tasks": int(actions.count(1)),
-        "mec_server_2_tasks": int(actions.count(2)),
-        "mec_server_3_tasks": int(actions.count(3))
-    }
+    return run_episode(
+        env,
+        "HEFT",
+        lambda current_env: heft.select_action()
+    )
 
 
 # ============================================================
-# FFY BASELINE: FEASIBILITY-FIRST YIELD
+# FFY BASELINE
 # ============================================================
 
 def select_ffy_action(env):
+
     """
-    Project-defined FFY heuristic.
+    Project-defined Feasibility-First Yield heuristic.
 
     Priority:
-    1. Prefer successful task execution.
-    2. Minimize task delay.
-    3. Minimize energy consumption.
-    4. Prefer higher reliability when other metrics are tied.
+    1. Successful execution
+    2. Minimum delay
+    3. Minimum energy
+    4. Maximum reliability
     """
 
     candidate_results = []
@@ -225,12 +265,12 @@ def select_ffy_action(env):
 
         temp_env = copy.deepcopy(env)
 
-        _, reward, terminated, truncated, info = temp_env.step(action)
+        _, _, _, _, info = temp_env.step(action)
 
-        success = bool(info.get("success", False))
-        delay = float(info.get("delay", float("inf")))
-        energy = float(info.get("energy", float("inf")))
-        reliability = float(info.get("reliability", 0.0))
+        success = bool(info["success"])
+        delay = float(info["delay"])
+        energy = float(info["energy"])
+        reliability = float(info["reliability"])
 
         score = (
             not success,
@@ -239,55 +279,24 @@ def select_ffy_action(env):
             -reliability
         )
 
-        candidate_results.append((score, action))
+        candidate_results.append(
+            (score, action)
+        )
 
-    candidate_results.sort(key=lambda item: item[0])
+    candidate_results.sort(
+        key=lambda item: item[0]
+    )
 
     return candidate_results[0][1]
 
 
 def run_ffy_episode(env):
 
-    observation, _ = env.reset()
-
-    rewards = []
-    delays = []
-    energies = []
-    reliabilities = []
-    successes = []
-    actions = []
-
-    terminated = False
-    truncated = False
-
-    while not (terminated or truncated):
-
-        action = select_ffy_action(env)
-
-        observation, reward, terminated, truncated, info = env.step(action)
-
-        rewards.append(reward)
-        delays.append(info["delay"])
-        energies.append(info["energy"])
-        reliabilities.append(info["reliability"])
-        successes.append(info["success"])
-        actions.append(action)
-
-    return {
-        "algorithm": "FFY",
-        "average_reward": float(np.mean(rewards)),
-        "average_task_reliability": float(np.mean(reliabilities)),
-        "minimum_reliability": float(np.min(reliabilities)),
-        "maximum_reliability": float(np.max(reliabilities)),
-        "average_delay": float(np.mean(delays)),
-        "average_energy": float(np.mean(energies)),
-        "total_energy": float(np.sum(energies)),
-        "success_rate": float(np.mean(successes) * 100),
-        "local_tasks": int(actions.count(0)),
-        "mec_server_1_tasks": int(actions.count(1)),
-        "mec_server_2_tasks": int(actions.count(2)),
-        "mec_server_3_tasks": int(actions.count(3))
-    }
+    return run_episode(
+        env,
+        "FFY",
+        select_ffy_action
+    )
 
 
 # ============================================================
@@ -295,14 +304,15 @@ def run_ffy_episode(env):
 # ============================================================
 
 def select_reliable_action(env):
+
     """
-    Project-defined reliability-aware offloading heuristic.
+    Project-defined reliability-aware heuristic.
 
     Priority:
-    1. Maximize task reliability.
-    2. Prefer successful execution.
-    3. Minimize delay.
-    4. Minimize energy consumption.
+    1. Maximum task reliability
+    2. Successful execution
+    3. Minimum delay
+    4. Minimum energy
     """
 
     candidate_results = []
@@ -311,12 +321,12 @@ def select_reliable_action(env):
 
         temp_env = copy.deepcopy(env)
 
-        _, reward, terminated, truncated, info = temp_env.step(action)
+        _, _, _, _, info = temp_env.step(action)
 
-        reliability = float(info.get("reliability", 0.0))
-        success = bool(info.get("success", False))
-        delay = float(info.get("delay", float("inf")))
-        energy = float(info.get("energy", float("inf")))
+        reliability = float(info["reliability"])
+        success = bool(info["success"])
+        delay = float(info["delay"])
+        energy = float(info["energy"])
 
         score = (
             -reliability,
@@ -325,52 +335,21 @@ def select_reliable_action(env):
             energy
         )
 
-        candidate_results.append((score, action))
+        candidate_results.append(
+            (score, action)
+        )
 
-    candidate_results.sort(key=lambda item: item[0])
+    candidate_results.sort(
+        key=lambda item: item[0]
+    )
 
     return candidate_results[0][1]
 
 
 def run_reliable_episode(env):
 
-    observation, _ = env.reset()
-
-    rewards = []
-    delays = []
-    energies = []
-    reliabilities = []
-    successes = []
-    actions = []
-
-    terminated = False
-    truncated = False
-
-    while not (terminated or truncated):
-
-        action = select_reliable_action(env)
-
-        observation, reward, terminated, truncated, info = env.step(action)
-
-        rewards.append(reward)
-        delays.append(info["delay"])
-        energies.append(info["energy"])
-        reliabilities.append(info["reliability"])
-        successes.append(info["success"])
-        actions.append(action)
-
-    return {
-        "algorithm": "Reliable Offloading",
-        "average_reward": float(np.mean(rewards)),
-        "average_task_reliability": float(np.mean(reliabilities)),
-        "minimum_reliability": float(np.min(reliabilities)),
-        "maximum_reliability": float(np.max(reliabilities)),
-        "average_delay": float(np.mean(delays)),
-        "average_energy": float(np.mean(energies)),
-        "total_energy": float(np.sum(energies)),
-        "success_rate": float(np.mean(successes) * 100),
-        "local_tasks": int(actions.count(0)),
-        "mec_server_1_tasks": int(actions.count(1)),
-        "mec_server_2_tasks": int(actions.count(2)),
-        "mec_server_3_tasks": int(actions.count(3))
-    }
+    return run_episode(
+        env,
+        "Reliable Offloading",
+        select_reliable_action
+    )

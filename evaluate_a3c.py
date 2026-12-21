@@ -1,51 +1,131 @@
-
+import os
 import torch
+import pandas as pd
 
 from algorithms.a3c import ActorCritic
 from environment.offloading_env import IoVOffloadingEnv
 
 
-def run_episode(env, model=None, seed=1000):
+STATE_DIM = 18
+ACTION_DIM = 4
 
-    state, info = env.reset(seed=seed)
+NUM_EPISODES = 200
+
+MODEL_FILE = "models/a3c_model_sumo.pth"
+CSV_FILE = "results/a3c_results_sumo.csv"
+
+
+def run_episode(env, model):
+
+    state, _ = env.reset()
 
     total_reward = 0.0
+
+    reliability_values = []
+    delay_values = []
+    energy_values = []
+    success_values = []
+
+    local_count = 0
+    mec_count = 0
+    invalid_count = 0
+
     terminated = False
     truncated = False
 
-    action_counts = [0, 0, 0, 0]
-
     while not (terminated or truncated):
 
-        if model is None:
-            # Random baseline
-            action = env.action_space.sample()
-
-        else:
-            # Trained A3C agent
-            state_tensor = torch.tensor(
-                state, dtype=torch.float32
-            )
-
-            with torch.no_grad():
-                action_logits, _ = model(state_tensor)
-                action = torch.argmax(action_logits).item()
-
-        action_counts[action] += 1
-
-        next_state, reward, terminated, truncated, info = env.step(
-            action
+        state_tensor = torch.tensor(
+            state,
+            dtype=torch.float32
         )
 
-        total_reward += reward
+        with torch.no_grad():
+
+            action_logits, _ = model(state_tensor)
+
+            action = torch.argmax(action_logits).item()
+
+        next_state, reward, terminated, truncated, info = (
+            env.step(action)
+        )
+
+        total_reward += float(reward)
+
+        reliability_values.append(
+            float(info["reliability"])
+        )
+
+        delay_values.append(
+            float(info["delay"])
+        )
+
+        energy_values.append(
+            float(info["energy"])
+        )
+
+        success_values.append(
+            float(info["success"])
+        )
+
+        if info.get("invalid_action", False):
+
+            invalid_count += 1
+
+        elif action == 0:
+
+            local_count += 1
+
+        else:
+
+            mec_count += 1
+
         state = next_state
 
-    return total_reward, action_counts
+    steps = len(reliability_values)
+
+    return {
+
+        "reward": total_reward,
+
+        "average_task_reliability": sum(
+            reliability_values
+        ) / steps,
+
+        "minimum_reliability": min(
+            reliability_values
+        ),
+
+        "maximum_reliability": max(
+            reliability_values
+        ),
+
+        "average_delay": sum(
+            delay_values
+        ) / steps,
+
+        "average_energy": sum(
+            energy_values
+        ) / steps,
+
+        "total_energy": sum(energy_values),
+
+        "success_rate": (
+            sum(success_values) / steps
+        ) * 100,
+
+        "local_tasks": local_count,
+
+        "mec_tasks": mec_count,
+
+        "invalid_actions": invalid_count
+    }
 
 
 def main():
 
-    # Create environment
+    os.makedirs("results", exist_ok=True)
+
     env = IoVOffloadingEnv(
         num_servers=3,
         w_r=0.5,
@@ -53,97 +133,85 @@ def main():
         w_e=0.25
     )
 
-    # Load trained A3C model
-    model = ActorCritic(9, 4)
+    if env.observation_space.shape[0] != STATE_DIM:
 
-    model.load_state_dict(
-        torch.load(
-            "a3c_model.pth",
-            map_location="cpu",
-            weights_only=True
+        raise ValueError(
+            f"Expected state dimension {STATE_DIM}, "
+            f"got {env.observation_space.shape[0]}"
         )
+
+    # Load trained A3C model
+    model = ActorCritic(STATE_DIM, ACTION_DIM)
+
+    checkpoint = torch.load(
+        MODEL_FILE,
+        map_location="cpu",
+        weights_only=True
     )
+
+    model.load_state_dict(checkpoint)
 
     model.eval()
 
-    num_episodes = 10
+    print("Trained A3C model loaded successfully.")
 
-    trained_rewards = []
-    random_rewards = []
+    episode_results = []
 
-    total_actions = [0, 0, 0, 0]
+    for episode in range(NUM_EPISODES):
 
-    print("\nTRAINED A3C AGENT")
-    print("-----------------")
+        result = run_episode(env, model)
 
-    for episode in range(num_episodes):
+        result["episode"] = episode + 1
 
-        reward, counts = run_episode(
-            env,
-            model=model,
-            seed=1000 + episode
-        )
+        episode_results.append(result)
 
-        trained_rewards.append(reward)
+        if (episode + 1) % 20 == 0:
 
-        for i in range(4):
-            total_actions[i] += counts[i]
+            print(
+                f"Completed episode "
+                f"{episode + 1}/{NUM_EPISODES}"
+            )
 
-        print(
-            "Episode:", episode + 1,
-            "| Reward:", round(reward, 4)
-        )
+    # Save CSV
+    results_df = pd.DataFrame(episode_results)
 
-    print("\nRANDOM BASELINE")
-    print("---------------")
-
-    for episode in range(num_episodes):
-
-        reward, _ = run_episode(
-            env,
-            model=None,
-            seed=1000 + episode
-        )
-
-        random_rewards.append(reward)
-
-        print(
-            "Episode:", episode + 1,
-            "| Reward:", round(reward, 4)
-        )
-
-    # Calculate average rewards
-    trained_average = sum(trained_rewards) / num_episodes
-
-    random_average = sum(random_rewards) / num_episodes
-
-    print("\nFINAL COMPARISON")
-    print("----------------")
-
-    print("A3C Average Reward:", round(trained_average, 4))
-
-    print("Random Average Reward:", round(random_average, 4))
-
-    print("\nA3C Action Distribution")
-
-    action_names = [
-        "Local Execution",
-        "MEC Server 1",
-        "MEC Server 2",
-        "MEC Server 3"
+    results_df = results_df[
+        [
+            "episode",
+            "reward",
+            "average_task_reliability",
+            "minimum_reliability",
+            "maximum_reliability",
+            "average_delay",
+            "average_energy",
+            "total_energy",
+            "success_rate",
+            "local_tasks",
+            "mec_tasks",
+            "invalid_actions"
+        ]
     ]
 
-    for i in range(4):
-        print(action_names[i], ":", total_actions[i])
+    results_df.to_csv(
+        CSV_FILE,
+        index=False
+    )
 
-    if trained_average > random_average:
-        print("\nA3C performs better than random baseline.")
+    print("\n======================================")
+    print("A3C EVALUATION COMPLETED")
+    print("======================================")
 
-    elif trained_average < random_average:
-        print("\nA3C performs worse than random baseline.")
+    print(f"Saved: {CSV_FILE}")
 
-    else:
-        print("\nA3C and random baseline have equal average rewards.")
+    print("\nAverage Results:")
+
+    print(
+        results_df.drop(
+            columns=["episode"]
+        ).mean()
+    )
+
+    env.close()
 
 
 if __name__ == "__main__":

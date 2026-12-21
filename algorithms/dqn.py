@@ -4,19 +4,17 @@ from stable_baselines3 import DQN
 from environment.offloading_env import IoVOffloadingEnv
 
 
-def train_dqn(total_timesteps=10000):
-    """
-    Train a DQN agent for IoV reliable task offloading.
-    """
+def train_dqn(total_timesteps=200000):
 
-    # Create models directory
     os.makedirs("models", exist_ok=True)
 
-    # Create IoV environment
-    env = IoVOffloadingEnv()
+    env = IoVOffloadingEnv(
+        w_r=0.5,
+        w_t=0.25,
+        w_e=0.25
+    )
 
     try:
-        # Initialize DQN model
         model = DQN(
             policy="MlpPolicy",
             env=env,
@@ -38,20 +36,20 @@ def train_dqn(total_timesteps=10000):
             seed=42
         )
 
-        print("\n===== DQN TRAINING STARTED =====")
+        print("\n===== DQN SUMO TRAINING STARTED =====")
+        print("Observation Space:", env.observation_space)
+        print("Action Space:", env.action_space)
         print("Total Timesteps:", total_timesteps)
 
-        # Train the model
         model.learn(
             total_timesteps=total_timesteps,
             progress_bar=True
         )
 
-        # Save trained model
-        model.save("models/dqn_iov")
+        model.save("models/dqn_iov_sumo")
 
-        print("\n===== TRAINING COMPLETED =====")
-        print("Model saved at: models/dqn_iov")
+        print("\n===== DQN TRAINING COMPLETED =====")
+        print("Model saved: models/dqn_iov_sumo.zip")
 
         return model
 
@@ -60,4 +58,4 @@ def train_dqn(total_timesteps=10000):
 
 
 if __name__ == "__main__":
-    train_dqn(total_timesteps=10000)
+    train_dqn(total_timesteps=200000)

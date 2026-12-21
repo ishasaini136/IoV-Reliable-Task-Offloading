@@ -1,4 +1,3 @@
-
 import os
 import pandas as pd
 
@@ -16,15 +15,6 @@ def main():
 
     os.makedirs("results", exist_ok=True)
 
-    # Create the common environment
-    env = IoVOffloadingEnv(
-        dataset_path="data/tasks.csv",
-        num_servers=3,
-        w_r=0.4,
-        w_t=0.3,
-        w_e=0.3
-    )
-
     algorithms = [
         ("Greedy", run_greedy_episode),
         ("HEFT", run_heft_episode),
@@ -34,26 +24,38 @@ def main():
 
     all_results = []
 
-    print("\nStarting baseline evaluation...\n")
+    print("\nStarting SUMO-based baseline evaluation...\n")
 
     for name, evaluation_function in algorithms:
 
-        print(f"Evaluating {name}...")
+        print(f"\nEvaluating {name}...")
 
-        result = evaluation_function(env)
-
-        all_results.append(result)
-
-        print(
-            f"{name}: "
-            f"Reward = {result['average_reward']:.4f}, "
-            f"Reliability = {result['average_task_reliability']:.4f}, "
-            f"Delay = {result['average_delay']:.6f}, "
-            f"Energy = {result['average_energy']:.6f}, "
-            f"Success Rate = {result['success_rate']:.2f}%"
+        env = IoVOffloadingEnv(
+            dataset_path="data/tasks.csv",
+            mobility_path="simulation/results/vehicle_mobility.csv",
+            num_servers=3,
+            communication_range=3000.0,
+            w_r=0.5,
+            w_t=0.25,
+            w_e=0.25
         )
 
-    # Save results
+        try:
+            result = evaluation_function(env)
+            all_results.append(result)
+
+            print(
+                f"{name}: "
+                f"Reward = {result['average_reward']:.6f}, "
+                f"Reliability = {result['average_task_reliability']:.6f}, "
+                f"Delay = {result['average_delay']:.6f}, "
+                f"Energy = {result['average_energy']:.6f}, "
+                f"Success Rate = {result['success_rate']:.2f}%"
+            )
+
+        finally:
+            env.close()
+
     results_df = pd.DataFrame(all_results)
 
     output_path = "results/baseline_comparison.csv"

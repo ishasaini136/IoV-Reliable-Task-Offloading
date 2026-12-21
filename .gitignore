@@ -1,15 +1,23 @@
-# SUMO generated output files
-simulation/sumo_config/fcd.xml
-simulation/sumo_config/tripinfo.xml
-
-# VS Code settings
-.vscode/
-# Python cache files
+# Python cache
 __pycache__/
 *.py[cod]
+.pytest_cache/
 
-# SUMO backup generated output
-simulation_backup/sumo_config/fcd.xml
-simulation_backup/sumo_config/tripinfo.xml
-﻿__pycache__/
-*.py[cod]
+# Virtual environments
+.venv/
+venv/
+
+# IDE settings
+.vscode/
+
+# SUMO generated output
+simulation/sumo_config/fcd.xml
+simulation/sumo_config/tripinfo.xml
+simulation/results/sumo_output.txt
+
+# Backup simulation folder
+simulation_backup/
+
+# Temporary files
+project_structure.txt
+*.log

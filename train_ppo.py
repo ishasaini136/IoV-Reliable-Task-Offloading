@@ -1,4 +1,5 @@
 
+import os
 import torch
 import numpy as np
 import pandas as pd
@@ -19,8 +20,16 @@ NUM_SERVERS = 3
 GAMMA = 1.0
 GAE_LAMBDA = 0.95
 
-SAVE_PATH = "algorithms/ppo/ppo_model.pth"
-RESULTS_PATH = "ppo_training_results.csv"
+SAVE_PATH = "models/ppo_model_sumo.pth"
+RESULTS_PATH = "results/ppo_training_sumo.csv"
+
+
+# -----------------------------------------
+# CREATE DIRECTORIES
+# -----------------------------------------
+
+os.makedirs("models", exist_ok=True)
+os.makedirs("results", exist_ok=True)
 
 
 # -----------------------------------------
@@ -37,10 +46,19 @@ env = IoVOffloadingEnv(
 state_dim = env.observation_space.shape[0]
 action_dim = env.action_space.n
 
+if state_dim != 18:
+    raise ValueError(
+        f"Expected state dimension 18, got {state_dim}"
+    )
+
 agent = PPOAgent(
     state_dim=state_dim,
     action_dim=action_dim
 )
+
+print("Observation dimension:", state_dim)
+print("Action dimension:", action_dim)
+print("SUMO mobility environment loaded.")
 
 
 # -----------------------------------------
@@ -58,19 +76,29 @@ for episode in range(NUM_EPISODES):
     done = False
     episode_reward = 0.0
 
-    # Metrics
     total_delay = 0.0
     total_energy = 0.0
 
     successful_tasks = 0
     total_tasks = 0
 
-    # Collect experience
+    local_count = 0
+    mec_count = 0
+    invalid_count = 0
+
+    reliabilities = []
+
+    # -------------------------------------
+    # COLLECT EXPERIENCE
+    # -------------------------------------
+
     while not done:
 
         action, log_prob, value = agent.select_action(state)
 
-        next_state, reward, terminated, truncated, info = env.step(action)
+        next_state, reward, terminated, truncated, info = (
+            env.step(action)
+        )
 
         done = terminated or truncated
 
@@ -87,22 +115,34 @@ for episode in range(NUM_EPISODES):
 
         state = next_state
 
-        episode_reward += reward
+        episode_reward += float(reward)
 
-        total_delay += info["delay"]
-        total_energy += info["energy"]
+        total_delay += float(info["delay"])
+        total_energy += float(info["energy"])
 
         successful_tasks += int(info["success"])
         total_tasks += 1
 
+        reliabilities.append(
+            float(info["reliability"])
+        )
+
+        if info["invalid_action"]:
+            invalid_count += 1
+
+        elif action == 0:
+            local_count += 1
+
+        else:
+            mec_count += 1
+
     # -------------------------------------
-    # RELIABILITY DIAGNOSTIC
+    # RELIABILITY METRICS
     # -------------------------------------
 
-    reliabilities = np.array(env.task_reliabilities)
+    reliabilities = np.array(reliabilities)
 
     average_reliability = np.mean(reliabilities)
-
     minimum_reliability = np.min(reliabilities)
     maximum_reliability = np.max(reliabilities)
 
@@ -111,21 +151,10 @@ for episode in range(NUM_EPISODES):
     print("\n--- Reliability Diagnostic ---")
 
     print("Number of tasks:", len(reliabilities))
-
     print("Zero reliability tasks:", zero_reliability_tasks)
-
-    print(
-        "Positive reliability tasks:",
-        np.sum(reliabilities > 0)
-    )
-
-    print(
-        "Average task reliability:",
-        average_reliability
-    )
-
+    print("Positive reliability tasks:", np.sum(reliabilities > 0))
+    print("Average reliability:", average_reliability)
     print("Minimum reliability:", minimum_reliability)
-
     print("Maximum reliability:", maximum_reliability)
 
     print("-------------------------------\n")
@@ -170,11 +199,10 @@ for episode in range(NUM_EPISODES):
     )
 
     # -------------------------------------
-    # CALCULATE PERFORMANCE METRICS
+    # PERFORMANCE METRICS
     # -------------------------------------
 
     average_delay = total_delay / total_tasks
-
     average_energy = total_energy / total_tasks
 
     success_rate = successful_tasks / total_tasks
@@ -203,6 +231,12 @@ for episode in range(NUM_EPISODES):
 
         "success_rate": success_rate,
 
+        "local_tasks": local_count,
+
+        "mec_tasks": mec_count,
+
+        "invalid_actions": invalid_count,
+
         "actor_loss": losses["actor_loss"],
 
         "critic_loss": losses["critic_loss"]
@@ -212,10 +246,13 @@ for episode in range(NUM_EPISODES):
     print(
         f"Episode {episode + 1}/{NUM_EPISODES} | "
         f"Reward: {episode_reward:.4f} | "
-        f"Average Reliability: {average_reliability:.6f} | "
+        f"Reliability: {average_reliability:.6f} | "
         f"Delay: {average_delay:.6f} | "
-        f"Average Energy: {average_energy:.6f} | "
+        f"Energy: {average_energy:.6f} | "
         f"Success: {success_rate:.2%} | "
+        f"Local: {local_count} | "
+        f"MEC: {mec_count} | "
+        f"Invalid: {invalid_count} | "
         f"Actor Loss: {losses['actor_loss']:.4f} | "
         f"Critic Loss: {losses['critic_loss']:.4f}"
     )
@@ -250,11 +287,10 @@ results_df.to_csv(
 # COMPLETION
 # -----------------------------------------
 
-print("\nTraining completed!")
+print("\nPPO SUMO TRAINING COMPLETED!")
 
 print("Model saved at:", SAVE_PATH)
 
 print("Results saved at:", RESULTS_PATH)
 
 env.close()
-

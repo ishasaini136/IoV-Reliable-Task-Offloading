@@ -8,19 +8,12 @@ from algorithms.ppo.networks import Actor, Critic
 
 
 class PPOAgent:
+
     def __init__(self, state_dim, action_dim):
 
         self.actor = Actor(state_dim, action_dim)
         self.critic = Critic(state_dim)
 
-        # State normalization
-        self.state_scale = torch.tensor(
-            [1e8, 1e9, 10.0, 1.0, 1e7, 1e9]
-            + [1e10] * (state_dim - 6),
-            dtype=torch.float32
-        )
-
-        # Optimizers
         self.actor_optimizer = optim.Adam(
             self.actor.parameters(), lr=0.0003
         )
@@ -31,19 +24,19 @@ class PPOAgent:
 
         self.loss_function = nn.MSELoss()
 
+    # Environment already provides normalized observations
     def normalize_state(self, state):
 
-        state = torch.as_tensor(
+        return torch.as_tensor(
             state, dtype=torch.float32
         )
-
-        return state / self.state_scale
 
     def select_action(self, state):
 
         state = self.normalize_state(state)
 
         with torch.no_grad():
+
             distribution = self.actor(state)
 
             action = distribution.sample()
@@ -63,7 +56,6 @@ class PPOAgent:
         entropy_coef=0.01
     ):
 
-        # States are already normalized in train.py
         states = torch.tensor(
             np.asarray(buffer.states),
             dtype=torch.float32
@@ -89,7 +81,6 @@ class PPOAgent:
             dtype=torch.float32
         )
 
-        # Normalize advantages
         advantages = (
             advantages - advantages.mean()
         ) / (advantages.std(unbiased=False) + 1e-8)
@@ -116,7 +107,6 @@ class PPOAgent:
                 advantage_batch = advantages[batch_indices]
                 return_batch = returns[batch_indices]
 
-                # Actor prediction
                 distribution = self.actor(state_batch)
 
                 new_log_probs = distribution.log_prob(
@@ -125,12 +115,10 @@ class PPOAgent:
 
                 entropy = distribution.entropy().mean()
 
-                # Probability ratio
                 ratio = torch.exp(
                     new_log_probs - old_log_prob_batch
                 )
 
-                # PPO clipped objective
                 surr1 = ratio * advantage_batch
 
                 surr2 = torch.clamp(
@@ -144,7 +132,6 @@ class PPOAgent:
                     - entropy_coef * entropy
                 )
 
-                # Critic prediction
                 predicted_values = self.critic(
                     state_batch
                 ).squeeze(-1)
@@ -154,7 +141,6 @@ class PPOAgent:
                     return_batch
                 )
 
-                # Update Actor
                 self.actor_optimizer.zero_grad()
 
                 actor_loss.backward()
@@ -166,7 +152,6 @@ class PPOAgent:
 
                 self.actor_optimizer.step()
 
-                # Update Critic
                 self.critic_optimizer.zero_grad()
 
                 critic_loss.backward()
@@ -184,6 +169,6 @@ class PPOAgent:
                 update_count += 1
 
         return {
-            "actor_loss": total_actor_loss / update_count,
-            "critic_loss": total_critic_loss / update_count
+            "actor_loss": total_actor_loss / max(update_count, 1),
+            "critic_loss": total_critic_loss / max(update_count, 1)
         }
